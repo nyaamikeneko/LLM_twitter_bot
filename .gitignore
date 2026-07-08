@@ -1,0 +1,6 @@
+.env
+__pycache__/
+*.pyc
+.streamlit/
+scheduled.json
+scheduled.log
