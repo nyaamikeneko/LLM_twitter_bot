@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import io
 import os
 
 import streamlit as st
 import streamlit.components.v1 as components
 from dotenv import load_dotenv
+from streamlit_paste_button import paste_image_button
 
 from fetcher import fetch_page_info
 from generator import generate_tweet
 from poster import browser_post_url, post_tweet
+from text_utils import tweet_length
 
 load_dotenv(override=True)
 
@@ -65,9 +68,18 @@ if "input_url" not in st.session_state:
     st.session_state.input_url = ""
 if "input_note" not in st.session_state:
     st.session_state.input_note = ""
+if "last_tweet_url" not in st.session_state:
+    st.session_state.last_tweet_url = ""
+if "image_bytes" not in st.session_state:
+    st.session_state.image_bytes = None
+if "image_name" not in st.session_state:
+    st.session_state.image_name = ""
+if "image_widget_version" not in st.session_state:
+    st.session_state.image_widget_version = 0
 
 
 def run_generate(url: str, note: str) -> None:
+    st.session_state.last_tweet_url = ""
     if not url.strip():
         st.error("URLを入力してください。")
         return
@@ -79,6 +91,10 @@ def run_generate(url: str, note: str) -> None:
             st.success("投稿文を生成しました。内容を確認して投稿してください。")
         except Exception as exc:
             st.error(f"生成に失敗しました: {exc}")
+
+
+def _clear_success() -> None:
+    st.session_state.last_tweet_url = ""
 
 
 with st.form("input_form", clear_on_submit=False):
@@ -128,21 +144,62 @@ components.html(
 if st.session_state.page_title:
     st.info(f"取得したページ: {st.session_state.page_title}")
 
+st.caption("URLを入力せず、ここに直接文章を入力して投稿することもできます。")
 st.text_area(
     "投稿プレビュー（編集できます）",
     key="draft",
     height=200,
+    on_change=_clear_success,
 )
 
-char_count = len(st.session_state.draft)
+char_count = tweet_length(st.session_state.draft)
 col1, col2 = st.columns(2)
 with col1:
-    st.caption(f"{char_count} / 280 文字")
+    st.caption(f"{char_count} / 280 文字（全角は2文字換算）")
 with col2:
     if char_count > 280:
         st.warning("280文字を超えています")
 
-can_post = bool(st.session_state.draft.strip()) and char_count <= 280
+st.markdown("**画像を添付（任意）**")
+_img_key = st.session_state.image_widget_version
+paste_col, upload_col = st.columns(2)
+with paste_col:
+    paste_result = paste_image_button(
+        "📋 クリップボードから貼り付け",
+        key=f"image_paste_{_img_key}",
+        errors="ignore",
+    )
+    if paste_result.image_data is not None:
+        buf = io.BytesIO()
+        paste_result.image_data.convert("RGB").save(buf, format="PNG")
+        st.session_state.image_bytes = buf.getvalue()
+        st.session_state.image_name = "pasted_image.png"
+with upload_col:
+    uploaded_image = st.file_uploader(
+        "画像ファイルを選択",
+        type=["png", "jpg", "jpeg", "gif", "webp"],
+        key=f"image_uploader_{_img_key}",
+        label_visibility="collapsed",
+    )
+    if uploaded_image is not None:
+        st.session_state.image_bytes = uploaded_image.getvalue()
+        st.session_state.image_name = uploaded_image.name
+
+if st.session_state.image_bytes:
+    st.image(st.session_state.image_bytes, caption=st.session_state.image_name, width=200)
+    if st.button("画像を削除"):
+        st.session_state.image_bytes = None
+        st.session_state.image_name = ""
+        st.session_state.image_widget_version += 1
+        st.rerun()
+
+can_post = (
+    bool(st.session_state.draft.strip()) or bool(st.session_state.image_bytes)
+) and char_count <= 280
+
+if st.session_state.last_tweet_url:
+    st.success("投稿しました！続けて別のリンクを追加できます。")
+    st.link_button("投稿を見る", st.session_state.last_tweet_url, use_container_width=True)
 
 if st.button(
     "Xに投稿する",
@@ -152,14 +209,27 @@ if st.button(
 ):
     with st.spinner("投稿中..."):
         try:
-            tweet_url = post_tweet(st.session_state.draft.strip())
-            st.success("投稿しました！")
-            st.link_button("投稿を見る", tweet_url)
+            tweet_url = post_tweet(
+                st.session_state.draft.strip(),
+                image=st.session_state.image_bytes,
+                image_filename=st.session_state.image_name or "image.png",
+            )
+            st.session_state.last_tweet_url = tweet_url
+            st.session_state.draft = ""
+            st.session_state.page_title = ""
+            st.session_state.input_url = ""
+            st.session_state.input_note = ""
+            st.session_state.image_bytes = None
+            st.session_state.image_name = ""
+            st.session_state.image_widget_version += 1
+            st.rerun()
         except Exception as exc:
             st.error(f"投稿に失敗しました: {exc}")
 
 with st.expander("予備: ブラウザで投稿（API不要）"):
-    if can_post:
+    if st.session_state.image_bytes:
+        st.caption("※画像はブラウザ投稿には反映されません（テキストのみ）。")
+    if can_post and st.session_state.draft.strip():
         st.link_button(
             "ブラウザで投稿画面を開く",
             browser_post_url(st.session_state.draft),

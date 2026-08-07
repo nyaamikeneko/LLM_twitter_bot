@@ -9,6 +9,7 @@ from google import genai
 from google.genai import types
 
 from fetcher import PageInfo
+from text_utils import trim_to_tweet_length, tweet_length
 
 GEMINI_DEFAULT_MODEL = "gemini-2.5-flash"
 GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash-lite",)
@@ -78,8 +79,8 @@ def _trim_tweet(text: str) -> str:
     text = text.strip()
     if not text:
         raise RuntimeError("LLMから投稿文を取得できませんでした。")
-    if len(text) > 280:
-        text = text[:277] + "..."
+    if tweet_length(text) > 280:
+        text = trim_to_tweet_length(text)
     return text
 
 
