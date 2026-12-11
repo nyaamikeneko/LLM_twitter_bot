@@ -1,6 +1,10 @@
 .env
+.venv/
+.DS_Store
 __pycache__/
 *.pyc
 .streamlit/
 scheduled.json
 scheduled.log
+scheduled.lock
+scheduled.tmp

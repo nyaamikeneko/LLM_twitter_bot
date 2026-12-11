@@ -4,18 +4,27 @@ from __future__ import annotations
 
 import io
 import os
+from datetime import datetime
 
 import streamlit as st
-import streamlit.components.v1 as components
 from dotenv import load_dotenv
 from streamlit_paste_button import paste_image_button
 
 from fetcher import fetch_page_info
 from generator import generate_tweet
 from poster import browser_post_url, post_tweet
+from scheduler import (
+    add_scheduled_post,
+    cancel_scheduled_post,
+    compute_schedule_time,
+    format_schedule_label,
+    list_scheduled_posts,
+    start_background_scheduler,
+)
 from text_utils import tweet_length
 
 load_dotenv(override=True)
+start_background_scheduler()
 
 st.set_page_config(page_title="Tweet Poster", page_icon="🐦", layout="centered")
 
@@ -76,6 +85,10 @@ if "image_name" not in st.session_state:
     st.session_state.image_name = ""
 if "image_widget_version" not in st.session_state:
     st.session_state.image_widget_version = 0
+if "post_error" not in st.session_state:
+    st.session_state.post_error = ""
+if "schedule_message" not in st.session_state:
+    st.session_state.schedule_message = ""
 
 
 def run_generate(url: str, note: str) -> None:
@@ -83,7 +96,12 @@ def run_generate(url: str, note: str) -> None:
     if not url.strip():
         st.error("URLを入力してください。")
         return
-    with st.spinner("ページを読み込み、Gemini検索で情報収集中..."):
+    spinner = (
+        "ページを読み込み、Gemini検索で情報収集中..."
+        if _search_label == "ON"
+        else "ページを読み込み、投稿文を生成中..."
+    )
+    with st.spinner(spinner):
         try:
             page = fetch_page_info(url.strip())
             st.session_state.page_title = page.title
@@ -95,6 +113,55 @@ def run_generate(url: str, note: str) -> None:
 
 def _clear_success() -> None:
     st.session_state.last_tweet_url = ""
+    st.session_state.post_error = ""
+    st.session_state.schedule_message = ""
+
+
+def _reset_inputs() -> None:
+    # ウィジェットのキーを書き換えるので、必ずコールバック（描画前）から呼ぶ
+    st.session_state.draft = ""
+    st.session_state.page_title = ""
+    st.session_state.input_url = ""
+    st.session_state.input_note = ""
+    st.session_state.image_bytes = None
+    st.session_state.image_name = ""
+    st.session_state.image_widget_version += 1
+
+
+def _on_post() -> None:
+    st.session_state.post_error = ""
+    st.session_state.schedule_message = ""
+    try:
+        tweet_url = post_tweet(
+            st.session_state.draft.strip(),
+            image=st.session_state.image_bytes,
+            image_filename=st.session_state.image_name or "image.png",
+        )
+    except Exception as exc:
+        st.session_state.post_error = f"投稿に失敗しました: {exc}"
+        return
+    st.session_state.last_tweet_url = tweet_url
+    _reset_inputs()
+
+
+def _on_schedule(days_later: int) -> None:
+    st.session_state.post_error = ""
+    st.session_state.last_tweet_url = ""
+    try:
+        post = add_scheduled_post(st.session_state.draft, days_later)
+    except Exception as exc:
+        st.session_state.post_error = f"予約に失敗しました: {exc}"
+        return
+    st.session_state.schedule_message = (
+        f"{format_schedule_label(days_later)} に予約しました（ID: {post.id}）"
+    )
+    _reset_inputs()
+
+
+def _on_remove_image() -> None:
+    st.session_state.image_bytes = None
+    st.session_state.image_name = ""
+    st.session_state.image_widget_version += 1
 
 
 with st.form("input_form", clear_on_submit=False):
@@ -109,7 +176,7 @@ with st.form("input_form", clear_on_submit=False):
         height=100,
         value=st.session_state.input_note,
     )
-    st.caption("メモ入力中に Ctrl+Enter で生成できます")
+    st.caption("メモ入力中に Ctrl+Enter（Macは ⌘+Enter）で生成できます")
     submitted = st.form_submit_button("生成する", type="primary", use_container_width=True)
 
 st.session_state.input_url = url
@@ -117,29 +184,6 @@ st.session_state.input_note = note
 
 if submitted:
     run_generate(url, note)
-
-components.html(
-    """
-    <script>
-    const doc = window.parent.document;
-    const handler = (e) => {
-      if (e.ctrlKey && e.key === "Enter") {
-        const buttons = doc.querySelectorAll("button");
-        for (const btn of buttons) {
-          if (btn.innerText.includes("生成する")) {
-            btn.click();
-            break;
-          }
-        }
-      }
-    };
-    doc.removeEventListener("keydown", window._tweetPosterCtrlEnter);
-    window._tweetPosterCtrlEnter = handler;
-    doc.addEventListener("keydown", handler);
-    </script>
-    """,
-    height=0,
-)
 
 if st.session_state.page_title:
     st.info(f"取得したページ: {st.session_state.page_title}")
@@ -171,9 +215,13 @@ with paste_col:
     )
     if paste_result.image_data is not None:
         buf = io.BytesIO()
-        paste_result.image_data.convert("RGB").save(buf, format="PNG")
-        st.session_state.image_bytes = buf.getvalue()
-        st.session_state.image_name = "pasted_image.png"
+        paste_result.image_data.save(buf, format="PNG")
+        pasted = buf.getvalue()
+        # 再実行のたびに同じ貼り付け結果で上書きしないよう、変化したときだけ反映
+        if st.session_state.get("_last_paste_sig") != hash(pasted):
+            st.session_state._last_paste_sig = hash(pasted)
+            st.session_state.image_bytes = pasted
+            st.session_state.image_name = "pasted_image.png"
 with upload_col:
     uploaded_image = st.file_uploader(
         "画像ファイルを選択",
@@ -181,17 +229,17 @@ with upload_col:
         key=f"image_uploader_{_img_key}",
         label_visibility="collapsed",
     )
-    if uploaded_image is not None:
+    if (
+        uploaded_image is not None
+        and st.session_state.get("_last_upload_id") != uploaded_image.file_id
+    ):
+        st.session_state._last_upload_id = uploaded_image.file_id
         st.session_state.image_bytes = uploaded_image.getvalue()
         st.session_state.image_name = uploaded_image.name
 
 if st.session_state.image_bytes:
     st.image(st.session_state.image_bytes, caption=st.session_state.image_name, width=200)
-    if st.button("画像を削除"):
-        st.session_state.image_bytes = None
-        st.session_state.image_name = ""
-        st.session_state.image_widget_version += 1
-        st.rerun()
+    st.button("画像を削除", on_click=_on_remove_image)
 
 can_post = (
     bool(st.session_state.draft.strip()) or bool(st.session_state.image_bytes)
@@ -201,30 +249,67 @@ if st.session_state.last_tweet_url:
     st.success("投稿しました！続けて別のリンクを追加できます。")
     st.link_button("投稿を見る", st.session_state.last_tweet_url, use_container_width=True)
 
-if st.button(
+if st.session_state.schedule_message:
+    st.success(st.session_state.schedule_message)
+if st.session_state.post_error:
+    st.error(st.session_state.post_error)
+
+st.button(
     "Xに投稿する",
     type="primary",
     use_container_width=True,
     disabled=not can_post,
-):
-    with st.spinner("投稿中..."):
-        try:
-            tweet_url = post_tweet(
-                st.session_state.draft.strip(),
-                image=st.session_state.image_bytes,
-                image_filename=st.session_state.image_name or "image.png",
-            )
-            st.session_state.last_tweet_url = tweet_url
-            st.session_state.draft = ""
-            st.session_state.page_title = ""
-            st.session_state.input_url = ""
-            st.session_state.input_note = ""
-            st.session_state.image_bytes = None
-            st.session_state.image_name = ""
-            st.session_state.image_widget_version += 1
-            st.rerun()
-        except Exception as exc:
-            st.error(f"投稿に失敗しました: {exc}")
+    on_click=_on_post,
+)
+
+with st.expander("予約投稿（毎日19:00 JST・テキストのみ）"):
+    _today_slot = compute_schedule_time(0)
+    _first_day = 0 if datetime.now(_today_slot.tzinfo) < _today_slot else 1
+    _day_options = list(range(_first_day, 8))
+    days_later = st.selectbox(
+        "投稿日",
+        _day_options,
+        format_func=lambda d: ("今日" if d == 0 else f"{d}日後") + f"（{format_schedule_label(d)}）",
+    )
+    if st.session_state.image_bytes:
+        st.caption("※予約投稿には画像は添付されません。")
+    st.caption(
+        "予約時刻にこのアプリが起動していれば自動で投稿されます。"
+        "アプリを閉じていても投稿したい場合は README の「予約投稿の自動実行」を参照してください。"
+    )
+    st.button(
+        "この文面を予約する",
+        use_container_width=True,
+        disabled=not (st.session_state.draft.strip() and char_count <= 280),
+        on_click=_on_schedule,
+        args=(days_later,),
+    )
+
+    _status_label = {
+        "pending": "予約中",
+        "posting": "投稿処理中",
+        "posted": "投稿済み",
+        "failed": "失敗",
+    }
+    _posts = list_scheduled_posts()
+    if _posts:
+        st.markdown("**予約一覧**")
+    for _post in reversed(_posts[-20:]):
+        _when = _post.scheduled_at[:16].replace("T", " ")
+        with st.container(border=True):
+            st.caption(f"{_when} JST ・ {_status_label.get(_post.status, _post.status)}")
+            st.text(_post.text)
+            if _post.tweet_url:
+                st.markdown(f"[投稿を見る]({_post.tweet_url})")
+            if _post.error:
+                st.caption(f"エラー: {_post.error}")
+            if _post.status == "pending":
+                st.button(
+                    "予約を取り消す",
+                    key=f"cancel_{_post.id}",
+                    on_click=cancel_scheduled_post,
+                    args=(_post.id,),
+                )
 
 with st.expander("予備: ブラウザで投稿（API不要）"):
     if st.session_state.image_bytes:

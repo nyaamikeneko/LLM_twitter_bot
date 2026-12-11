@@ -6,8 +6,10 @@ import io
 import os
 from urllib.parse import quote
 
+import requests
 import tweepy
 from dotenv import load_dotenv
+from requests_oauthlib import OAuth1
 
 from text_utils import tweet_length
 
@@ -32,6 +34,58 @@ def _build_v1_api() -> tweepy.API:
         os.environ["X_ACCESS_TOKEN_SECRET"],
     )
     return tweepy.API(auth)
+
+
+MEDIA_UPLOAD_V2_URL = "https://api.x.com/2/media/upload"
+
+
+def _oauth1() -> OAuth1:
+    return OAuth1(
+        os.environ["X_API_KEY"],
+        os.environ["X_API_SECRET"],
+        os.environ["X_ACCESS_TOKEN"],
+        os.environ["X_ACCESS_TOKEN_SECRET"],
+    )
+
+
+def _media_category(filename: str) -> str:
+    return "tweet_gif" if filename.lower().endswith(".gif") else "tweet_image"
+
+
+def _upload_media_v2(image: bytes, filename: str) -> str:
+    """X API v2 の media upload（v1.1 は廃止予定のためこちらを優先）。"""
+    response = requests.post(
+        MEDIA_UPLOAD_V2_URL,
+        auth=_oauth1(),
+        files={"media": (filename, image)},
+        data={"media_category": _media_category(filename)},
+        timeout=60,
+    )
+    if response.status_code >= 400:
+        raise RuntimeError(f"v2 media upload {response.status_code}: {response.text[:300]}")
+    data = response.json().get("data") or {}
+    media_id = data.get("id") or data.get("media_id_string")
+    if not media_id:
+        raise RuntimeError(f"v2 media upload: media id がありません: {response.text[:300]}")
+    return str(media_id)
+
+
+def _upload_media_v1(image: bytes, filename: str) -> str:
+    media = _build_v1_api().media_upload(filename=filename, file=io.BytesIO(image))
+    return str(media.media_id)
+
+
+def upload_media(image: bytes, filename: str) -> str:
+    """v2 で失敗したら v1.1 で再試行する。"""
+    try:
+        return _upload_media_v2(image, filename)
+    except Exception as v2_exc:
+        try:
+            return _upload_media_v1(image, filename)
+        except Exception as v1_exc:
+            raise RuntimeError(
+                f"画像のアップロードに失敗しました: v2: {v2_exc} / v1.1: {v1_exc}"
+            ) from v1_exc
 
 
 def post_tweet(
@@ -60,16 +114,10 @@ def post_tweet(
 
     media_ids = None
     if image:
-        try:
-            media = _build_v1_api().media_upload(
-                filename=image_filename, file=io.BytesIO(image)
-            )
-            media_ids = [media.media_id]
-        except tweepy.TweepyException as exc:
-            raise RuntimeError(f"画像のアップロードに失敗しました: {exc}") from exc
+        media_ids = [upload_media(image, image_filename)]
 
     try:
-        response = client.create_tweet(text=text, media_ids=media_ids)
+        response = client.create_tweet(text=text or None, media_ids=media_ids)
     except tweepy.TweepyException as exc:
         detail = ""
         response = getattr(exc, "response", None)
@@ -87,7 +135,7 @@ def post_tweet(
             raise RuntimeError(
                 "X API が拒否しました（403）。console.x.com で "
                 "Credits 残高・Project 内の App・Read and Write 権限を確認し、"
-                "キーを再発行して .env を更新したら start.bat でアプリを再起動してください。"
+                "キーを再発行して .env を更新したらアプリを再起動してください。"
                 + detail
             ) from exc
         if "402" in message or "CreditsDepleted" in message:

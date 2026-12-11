@@ -1,65 +1,106 @@
-"""Xの文字数カウント（全角文字は2文字換算、URLはt.co短縮の23文字換算）。"""
+"""Xの文字数カウント（twitter-text v3 の weighted length 準拠、URLはt.co短縮の23文字換算）。"""
 
 from __future__ import annotations
 
 import re
 
-_URL_PATTERN = re.compile(r"https?://\S+")
+# X は URL を ASCII 部分までとして扱う（直後の日本語はURLに含めない）
+_URL_PATTERN = re.compile(r"https?://[!-~]+")
 TCO_URL_LENGTH = 23
 
-# Xの weighted length 判定で「2文字」扱いになる主な全角レンジ
-# (twitter-text の config.json に基づく簡易版)
-_WEIGHTED_RANGES = (
-    (0x1100, 0x115F),  # ハングル字母
-    (0x2E80, 0x303E),  # CJK部首・記号
-    (0x3041, 0x33FF),  # ひらがな・カタカナ・CJK互換
-    (0x3400, 0x4DBF),  # CJK拡張A
-    (0x4E00, 0x9FFF),  # CJK統合漢字
-    (0xA000, 0xA4CF),  # 彝文字
-    (0xAC00, 0xD7A3),  # ハングル音節
-    (0xF900, 0xFAFF),  # CJK互換漢字
-    (0xFE30, 0xFE4F),  # CJK互換形
-    (0xFF00, 0xFF60),  # 全角英数・記号
-    (0xFFE0, 0xFFE6),  # 全角記号
-    (0x1F300, 0x1F64F),  # 絵文字系
-    (0x1F900, 0x1F9FF),  # 絵文字系
-    (0x20000, 0x3FFFD),  # CJK拡張B以降
+# twitter-text v3 config: この範囲は1文字、それ以外（CJK・記号・絵文字など）は2文字
+_LIGHT_RANGES = (
+    (0x0000, 0x10FF),  # ラテン・ギリシャ・キリル等
+    (0x2000, 0x200D),  # 一般句読点の一部
+    (0x2010, 0x201F),  # ダッシュ・引用符
+    (0x2032, 0x2037),  # プライム
 )
+
+# 前の文字と合わせて1つの絵文字になる結合用文字（単独では数えない）
+_ZERO_WEIGHT_RANGES = (
+    (0xFE00, 0xFE0F),  # 異体字セレクタ
+    (0x1F3FB, 0x1F3FF),  # 肌の色
+    (0xE0020, 0xE007F),  # タグ文字（地域旗）
+)
+_ZWJ = "‍"
+
+
+def _in(code: int, ranges: tuple[tuple[int, int], ...]) -> bool:
+    return any(lo <= code <= hi for lo, hi in ranges)
 
 
 def _char_weight(ch: str) -> int:
     code = ord(ch)
-    for lo, hi in _WEIGHTED_RANGES:
-        if lo <= code <= hi:
-            return 2
-    return 1
+    if _in(code, _ZERO_WEIGHT_RANGES):
+        return 0
+    return 1 if _in(code, _LIGHT_RANGES) else 2
+
+
+def _text_weights(text: str) -> list[int]:
+    """各文字の重み。ZWJで連結された絵文字は先頭の1文字分だけ数える。"""
+    weights: list[int] = []
+    joined = False
+    for ch in text:
+        if ch == _ZWJ:
+            weights.append(0)
+            joined = True
+        elif joined:
+            weights.append(0)
+            joined = False
+        else:
+            weights.append(_char_weight(ch))
+    return weights
+
+
+def _segments(text: str) -> list[tuple[str, int]]:
+    """テキストを (断片, 重み) に分割する。URLは1断片で23、それ以外は1文字ずつ。"""
+    segs: list[tuple[str, int]] = []
+    last_end = 0
+    for m in _URL_PATTERN.finditer(text):
+        chunk = text[last_end : m.start()]
+        segs.extend(zip(chunk, _text_weights(chunk)))
+        segs.append((m.group(0), TCO_URL_LENGTH))
+        last_end = m.end()
+    chunk = text[last_end:]
+    segs.extend(zip(chunk, _text_weights(chunk)))
+    return segs
 
 
 def tweet_length(text: str) -> int:
     """Xの実際のカウント方式に近い文字数（全角=2、URL=23固定）を返す。"""
+    return sum(w for _, w in _segments(text))
+
+
+def _truncate(text: str, budget: int) -> str:
+    """URLを途中で切らずに、budget 以内に収まるところまで残す。"""
+    result: list[str] = []
     total = 0
-    last_end = 0
-    for m in _URL_PATTERN.finditer(text):
-        total += sum(_char_weight(c) for c in text[last_end : m.start()])
-        total += TCO_URL_LENGTH
-        last_end = m.end()
-    total += sum(_char_weight(c) for c in text[last_end:])
-    return total
+    for seg, w in _segments(text):
+        if total + w > budget:
+            break
+        result.append(seg)
+        total += w
+    return "".join(result).rstrip()
 
 
 def trim_to_tweet_length(text: str, limit: int = 280) -> str:
-    """weighted length が limit を超える場合、末尾を "..." で切り詰める。"""
+    """weighted length が limit を超える場合、本文末尾を "..." で切り詰める。
+
+    末尾にURLがある場合（生成文の形式）は、URLを残して本文側だけを削る。
+    """
     if tweet_length(text) <= limit:
         return text
 
     ellipsis = "..."
-    budget = limit - tweet_length(ellipsis)
-    result: list[str] = []
-    total = 0
-    for ch in text:
-        w = _char_weight(ch)
-        if total + w > budget:
-            break
-        result.append(ch)
-        total += w
-    return "".join(result) + ellipsis
+    body, tail = text, ""
+    urls = list(_URL_PATTERN.finditer(text))
+    if urls and not text[urls[-1].end() :].strip():
+        last = urls[-1]
+        # URL直前の空白・改行ごと末尾として残す
+        body = text[: last.start()].rstrip()
+        tail = text[len(body) : last.end()]
+
+    budget = limit - tweet_length(ellipsis) - tweet_length(tail)
+    if budget <= 0:
+        return _truncate(text, limit - tweet_length(ellipsis)) + ellipsis
+    return _truncate(body, budget) + ellipsis + tail

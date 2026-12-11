@@ -142,6 +142,7 @@ def _generate_with_gemini(prompt: str, use_search: bool) -> str:
             text = _generate_with_gemini_model(client, model_name, prompt, use_search)
             if text:
                 return text
+            last_error = RuntimeError(f"{model_name} から空の応答が返りました")
         except Exception as exc:
             last_error = exc
             message = str(exc)
@@ -153,7 +154,7 @@ def _generate_with_gemini(prompt: str, use_search: bool) -> str:
             raise
 
     raise RuntimeError(
-        "Gemini API で利用できるモデルがありません。\n"
+        "Gemini API で投稿文を生成できませんでした。\n"
         "対処法:\n"
         "1. .env の GEMINI_MODEL を gemini-2.5-flash に設定\n"
         "2. https://aistudio.google.com の Billing / クレジット残高を確認\n"

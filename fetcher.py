@@ -57,7 +57,9 @@ def fetch_page_info(url: str) -> PageInfo:
     if response.status_code >= 400:
         return _fallback_page_info(url)
 
-    response.encoding = response.apparent_encoding or "utf-8"
+    # ヘッダーで charset が指定されていない場合だけ推測する
+    if "charset" not in response.headers.get("Content-Type", "").lower():
+        response.encoding = response.apparent_encoding or "utf-8"
 
     soup = BeautifulSoup(response.text, "html.parser")
 
