@@ -26,10 +26,10 @@ if [ ! -x ".venv/bin/python" ]; then
     python3 -m venv .venv || { read -r -p "仮想環境の作成に失敗しました。Enterキーで閉じます"; exit 1; }
 fi
 
-if ! .venv/bin/python -c "import streamlit, tweepy, google.genai, streamlit_paste_button, requests_oauthlib" >/dev/null 2>&1; then
+if ! .venv/bin/python -c "import streamlit, tweepy, google.genai, streamlit_paste_button, requests_oauthlib; v = tuple(int(x) for x in streamlit.__version__.split('.')[:2]); assert v >= (1, 45)" >/dev/null 2>&1; then
     echo "必要なパッケージをインストール中..."
     .venv/bin/python -m pip install --upgrade pip >/dev/null
-    .venv/bin/python -m pip install -r requirements.txt || { read -r -p "インストールに失敗しました。Enterキーで閉じます"; exit 1; }
+    .venv/bin/python -m pip install --upgrade -r requirements.txt || { read -r -p "インストールに失敗しました。Enterキーで閉じます"; exit 1; }
 fi
 
 # 古いプロセスが 8501 番ポートを使っていたら停止
@@ -40,7 +40,7 @@ if [ -n "$OLD_PID" ]; then
     sleep 1
 fi
 
-.venv/bin/python -m streamlit run app.py --server.port 8501 --server.headless false
+.venv/bin/python -m streamlit run app.py --server.port 8501 --server.headless false --theme.base light
 
 echo ""
 echo "アプリを停止しました。"

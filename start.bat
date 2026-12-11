@@ -31,10 +31,10 @@ if errorlevel 1 (
 echo Stopping old process on port 8501...
 powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort 8501 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }" 2>nul
 
-python -c "import streamlit, tweepy, google.genai, streamlit_paste_button, requests_oauthlib" >nul 2>&1
+python -c "import streamlit, tweepy, google.genai, streamlit_paste_button, requests_oauthlib; v = tuple(int(x) for x in streamlit.__version__.split('.')[:2]); assert v >= (1, 45)" >nul 2>&1
 if errorlevel 1 (
     echo Installing required packages ^(first run^)...
-    python -m pip install -r requirements.txt
+    python -m pip install --upgrade -r requirements.txt
     if errorlevel 1 (
         echo [ERROR] Failed to install required packages.
         pause
@@ -42,7 +42,7 @@ if errorlevel 1 (
     )
 )
 
-python -m streamlit run app.py --server.port 8501 --server.headless false
+python -m streamlit run app.py --server.port 8501 --server.headless false --theme.base light
 
 echo.
 echo App stopped.

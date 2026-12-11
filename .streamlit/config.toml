@@ -1,0 +1,14 @@
+# OS がダークモードでも文字が背景に溶けないよう、ライトテーマに固定する
+[theme]
+base = "light"
+primaryColor = "#1D9BF0"
+backgroundColor = "#F4F6F9"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F1419"
+font = "sans serif"
+
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false
